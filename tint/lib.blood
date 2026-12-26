@@ -7,13 +7,16 @@
 /// without one (`UsageKind.Error { err: .MissingSubcommand }`). `tint` hijacks those
 /// `Usage` values: `[[tint.run]]` and `[[tint.report]]` parse exactly like `cli.parse` /
 /// `cli.run`, swap help pages and missing-subcommand errors for [[tint.render_help]]
-/// output (exit code 0), and style other parse errors through the same badge renderer
-/// instead of the built-in clap-style block.
+/// output (keeping Blood's native exit code), and style other parse errors through
+/// the same badge renderer instead of the built-in clap-style block.
+///
+/// `tint` does not declare any CLI flags or read argv itself: callers construct a
+/// `tint.Config` explicitly and pass it to `tint.run` / `tint.report`.
 ///
 /// Quick start:
 /// ```blood
 /// pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-///     let cfg = tint.config_from_args(std.os.args(), tint.Config.default())
+///     let cfg = tint.Config { theme: tint.Theme.Default, color: tint.ColorChoice.Auto, ..tint.Config.default() }
 ///     tint.run<MyCli>(cfg, { args => handle(args)? })
 /// }
 /// ```

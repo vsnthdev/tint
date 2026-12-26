@@ -14,8 +14,11 @@ are rendered in the badge style too (`ERROR` / `USAGE` banners) via
 
 ## Workspace
 
-- `tint/` — the library (`style.blood`, `render.blood`, `config.blood`, `lib.blood`)
+- `tint/` — the library (`style.blood`, `render.blood`, `lib.blood`)
 - `demo/` — executable CLI used to compile-test and demo the library
+
+`tint` declares no CLI flags and never reads argv or env for its own config: the caller
+constructs a `tint.Config` explicitly (using `Theme`, `ColorChoice` and the config fields).
 
 ## Usage
 
@@ -27,7 +30,7 @@ pub struct Basic {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let cfg = tint.config_from_args(std.os.args(), tint.Config.default())
+    let cfg = tint.Config { theme: tint.Theme.Default, color: tint.ColorChoice.Auto, ..tint.Config.default() }
     tint.run<Basic>(cfg, { args => handle(args)? })
 }
 ```
@@ -56,16 +59,17 @@ try {
 | `show_help_without_subcommand` | `true` | print badge help when no subcommand was given (native exit code kept) |
 | `style_errors` | `true` | render other parse errors with `ERROR` / `USAGE` badges |
 
-`tint.config_from_args(args, base)` also reads `--theme <name>`, `--color`, `--no-color`,
-`TINT_THEME` and `TINT_COLOR` before `cli.parse` short-circuits on help.
+`ColorChoice.Auto` itself honors `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`,
+`CLICOLOR=0`, `TERM=dumb` and TTY detection when deciding whether to emit ANSI escapes;
+it does not affect parsing.
 
 ## Running the demo
 
 ```sh
 blood build demo.main -o /tmp/demo
+/tmp/demo
 /tmp/demo --help
-/tmp/demo --color --help
-/tmp/demo --theme vibrant --color --help
+FORCE_COLOR=1 /tmp/demo --help
 /tmp/demo run --help
 /tmp/demo run -n 3 -v
 ```

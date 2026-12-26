@@ -2,10 +2,10 @@
 /// `@derive(cli.Command)` parser.
 ///
 /// Run `blood run demo.main -- --help`, `blood run demo.main -- run --help`, or
-/// `blood run demo.main -- --theme vibrant --help`.
+/// `blood run demo.main --` (no subcommand → styled help, native exit code).
 namespace demo
 
-/// A small task runner with subcommands, options, flags and a custom theme switch.
+/// A small task runner with subcommands, options and flags.
 @derive(cli.Command)
 @cli.Command(
     name: "basic",
@@ -14,12 +14,6 @@ namespace demo
     after_help: "Run 'basic <command> --help' for details.",
 )
 pub struct Basic {
-    /// Color theme for help pages.
-    @cli.Command(long: "theme", help: "Help color theme", default: "default")
-    theme: str,
-    /// Force color even when stdout is not a TTY (auto honors NO_COLOR / FORCE_COLOR).
-    @cli.Command(long: "color", help: "Always emit ANSI color")
-    color: bool = false,
     commands: Commands,
 }
 
@@ -46,15 +40,10 @@ pub enum Commands {
     Videos,
 }
 
-/// Resolves the theme requested on the command line.
-priv fn config_for(args: Basic) -> tint.Config {
-    let theme: tint.Theme = match args.theme {
-        "minimal" => tint.Theme.Minimal,
-        "vibrant" => tint.Theme.Vibrant,
-        _ => tint.Theme.Default,
-    }
-    let choice: tint.ColorChoice = if args.color { tint.ColorChoice.Always } else { tint.ColorChoice.Auto }
-    tint.Config { theme, color: choice, ..tint.Config.default() }
+/// The demo chooses its `tint.Config` explicitly, then passes it to `tint.run`.
+/// `tint` itself declares no flags and never reads argv or env for config.
+fn demo_config() -> tint.Config {
+    tint.Config { theme: tint.Theme.Default, color: tint.ColorChoice.Auto, ..tint.Config.default() }
 }
 
 /// Prints what the parser decoded, so the demo proves the built-in parser still works.
@@ -71,24 +60,19 @@ pub fn handle(args: Basic) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
 }
 
 /// Entry: parse with Blood's built-in CLI parser, hijacking help output with `tint`.
-/// The theme is chosen directly from raw argv before parsing so `--theme` can also style
-/// the help page produced by `--help` (which short-circuits parsing).
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let cfg: tint.Config = tint.config_from_args(std.os.args(), tint.Config.default())
-    try {
-        let args: Basic = tint.parse<Basic>(std.os.args())?
-        handle(args)?
-    } catch {
-        std.sys.IoError { .. } => 1,
-        u => tint.report<Basic>(u, cfg),
-    }
+    tint.run<Basic>(demo_config(), { args =>
+        try {
+            handle(args)?
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    })
 }
 
-test "parses root options and a subcommand" {
-    let args: Basic = tint.parse<Basic>(["--theme", "minimal", "run", "-n", "3", "-v"])?
-    assert args.theme == "minimal"
+test "parses a subcommand and its options" {
+    let args: Basic = tint.parse<Basic>(["run", "-n", "3", "-v"])?
     assert args.commands is .Run { count, verbose } && count == 3 && verbose
-    assert config_for(args).theme == tint.Theme.Minimal
 }
 
 test "help is replaced by the badge style" {
@@ -100,14 +84,5 @@ test "help is replaced by the badge style" {
         assert page.contains(" OPTIONS ")
         assert page.contains("   run")
         assert page.contains("   login")
-        assert page.contains("   --theme <THEME>")
-    }
-}
-
-test "config_from_args reads theme and color flags" {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
-        let cfg: tint.Config = tint.config_from_args(["--theme", "vibrant", "--color", "--help"], tint.Config.default())
-        assert cfg.theme == tint.Theme.Vibrant
-        assert cfg.color == tint.ColorChoice.Always
     }
 }
