@@ -1,0 +1,63 @@
+/// Scans raw argv for `--theme`, `--color` and color variables, so a CLI can pick its
+/// `tint.Config` before `cli.parse` short-circuits on `--help` / `-h` / `--help-all`.
+namespace tint
+
+/// Reads `tint` presentation flags from `args` (without the program name), falling back
+/// to `base` for anything not specified. Also honors `TINT_COLOR` (`never`/`always`/`auto`)
+/// and `TINT_THEME` (`default`/`minimal`/`vibrant`).
+pub fn config_from_args(args: [str], base: Config) -> Config needs { std.sys.Env } {
+    let cfg: Config = base
+    let theme_env: str = std.sys.Env.var("TINT_THEME") ?? ""
+    if theme_env.len > 0 {
+        cfg.theme = theme_from_name(theme_env, cfg.theme)
+    }
+    let color_env: str = std.sys.Env.var("TINT_COLOR") ?? ""
+    if color_env.len > 0 {
+        cfg.color = color_from_name(color_env, cfg.color)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--theme" && i + 1 < args.len() {
+            cfg.theme = theme_from_name(args[i + 1], cfg.theme)
+            i += 2
+            continue
+        }
+        if tok.starts_with("--theme=") {
+            cfg.theme = theme_from_name(tok[8..tok.len], cfg.theme)
+        } else if tok == "--color" {
+            cfg.color = ColorChoice.Always
+        } else if tok == "--no-color" {
+            cfg.color = ColorChoice.Never
+        }
+        i += 1
+    }
+    cfg
+}
+
+/// Maps a theme name to a [[Theme]], keeping `fallback` when unrecognized.
+pub fn theme_from_name(name: str, fallback: Theme) -> Theme {
+    match name {
+        "default" => Theme.Default,
+        "minimal" => Theme.Minimal,
+        "vibrant" => Theme.Vibrant,
+        _ => fallback,
+    }
+}
+
+/// Maps a color name to a [[ColorChoice]], keeping `fallback` when unrecognized.
+pub fn color_from_name(name: str, fallback: ColorChoice) -> ColorChoice {
+    match name {
+        "never" => ColorChoice.Never,
+        "always" => ColorChoice.Always,
+        "auto" => ColorChoice.Auto,
+        _ => fallback,
+    }
+}
+
+test "theme and color names map cleanly" {
+    assert theme_from_name("vibrant", Theme.Default) == Theme.Vibrant
+    assert theme_from_name("?", Theme.Default) == Theme.Default
+    assert color_from_name("never", ColorChoice.Auto) == ColorChoice.Never
+    assert color_from_name("?", ColorChoice.Auto) == ColorChoice.Auto
+}

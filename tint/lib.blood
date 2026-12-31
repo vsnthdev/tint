@@ -1,0 +1,258 @@
+/// `tint` — badge-style custom help for Blood's built-in `cli` parser, mirroring Rust's
+/// `clor` / `rupa`.
+///
+/// Blood already parses command lines with `@derive(cli.Command)` and `cli.parse<T>`, and
+/// stops with a structured `cli.Usage` when the user asks for help (`--help`, `-h`,
+/// `--help-all`, `--version`), or when a command that requires subcommands is invoked
+/// without one (`UsageKind.Error { err: .MissingSubcommand }`). `tint` hijacks those
+/// `Usage` values: `[[tint.run]]` and `[[tint.report]]` parse exactly like `cli.parse` /
+/// `cli.run`, swap help pages and missing-subcommand errors for [[tint.render_help]]
+/// output (exit code 0), and style other parse errors through the same badge renderer
+/// instead of the built-in clap-style block.
+///
+/// Quick start:
+/// ```blood
+/// pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+///     let cfg = tint.config_from_args(std.os.args(), tint.Config.default())
+///     tint.run<MyCli>(cfg, { args => handle(args)? })
+/// }
+/// ```
+namespace tint
+
+/// How `tint` decides whether to emit ANSI escapes.
+///
+/// `Auto` is the default and honors `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`,
+/// `CLICOLOR=0`, `TERM=dumb`, and whether stdout is a TTY.
+@derive(std.Eq, std.Show, Copy)
+pub enum ColorChoice {
+    Never,
+    Always,
+    Auto,
+}
+
+/// Configuration for a `tint` help renderer.
+@derive(std.Eq, std.Show, Copy, std.Default)
+pub struct Config {
+    /// Preset palette (`Default` mirrors `clor::Theme::default`).
+    pub theme: Theme = Theme.Default,
+    /// Color policy (default `Auto`).
+    pub color: ColorChoice = ColorChoice.Auto,
+    /// Whether to replace `-h` / `--help` / `--help-all` pages (default true).
+    pub replace_help: bool = true,
+    /// When a command requires a subcommand and none was given, print badge help
+    /// instead of the plain error, keeping Blood's native exit code (default true).
+    pub show_help_without_subcommand: bool = true,
+    /// Whether to render other parse errors in the badge style (default true). When false,
+    /// non-missing-subcommand errors keep the built-in clap-style wording.
+    pub style_errors: bool = true,
+}
+
+/// Resolves `choice` to an enabled flag with the FFI-free color check.
+pub fn color_on(choice: ColorChoice) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let mode: std.sys.ColorMode = match choice {
+        ColorChoice.Never => std.sys.ColorMode.Never,
+        ColorChoice.Always => std.sys.ColorMode.Always,
+        ColorChoice.Auto => std.sys.ColorMode.Auto,
+    }
+    color_enabled_no_ffi(mode)
+}
+
+/// Renders a `tint` help page for `spec` / `cmd` / `level` using `config`.
+pub fn page(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel, config: Config) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let color: bool = color_on(config.color)
+    render_help(s, cmd, level, style_for(config.theme), color)
+}
+
+/// Renders the root help page for `T` using `config`.
+pub fn help<T: cli.Command>(config: Config, level: cli.HelpLevel) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let s: cli.Spec = cli.describe<T>("")
+    page(s, cli.ROOT_CMD, level, config)
+}
+
+/// Rewrites a `cli.Usage` from the built-in parser:
+/// - `UsageKind.Help` gets `tint`'s badge help page.
+/// - `UsageKind.Error { err: .MissingSubcommand }` prints the badge help page while
+///   preserving Blood's native exit code (`2`) when `show_help_without_subcommand`
+///   is enabled, so running a command with no subcommand prints styled help instead
+///   of the plain built-in error.
+/// - Other parse errors get a badge-styled `ERROR` block when `style_errors` is enabled;
+///   version and completions always pass through untouched.
+///
+/// The returned `cli.Usage` keeps structured facts intact for callers that inspect it.
+pub fn tint_usage<T: cli.Command>(move u: cli.Usage, config: Config) -> cli.Usage needs { std.sys.Env, std.sys.Stdio } {
+    match u.kind {
+        cli.UsageKind.Help { level } => {
+            if !config.replace_help { return u }
+            let s: cli.Spec = cli.describe<T>("")
+            let message: str = render_usage(s, u.usage, level, style_for(config.theme), color_on(config.color))
+            cli.Usage {
+                message,
+                usage: u.usage,
+                code: u.code,
+                kind: u.kind,
+            }
+        },
+        cli.UsageKind.Error { err } => {
+            if config.show_help_without_subcommand && err is cli.ParseError.MissingSubcommand { .. } {
+                let s: cli.Spec = cli.describe<T>("")
+                let level: cli.HelpLevel = cli.HelpLevel.Long
+                let message: str = render_usage(s, u.usage, level, style_for(config.theme), color_on(config.color))
+                return cli.Usage {
+                    message,
+                    usage: u.usage,
+                    code: u.code,
+                    kind: u.kind,
+                }
+            }
+            if config.style_errors {
+                let styles: StyleConfig = style_for(config.theme)
+                let color: bool = color_on(config.color)
+                let err_badge: str = badge("ERROR", styles.options_badge, color)
+                let usage_badge: str = badge("USAGE", styles.usage_badge, color)
+                let message: str = "\n\n$CP$err_badge\n\n"
+                for line in u.message.lines() {
+                    if line.starts_with("Usage:") {
+                        message.push("\n$CP$usage_badge\n\n$SP")
+                        message.push(line)
+                        message.push("\n")
+                    } else if line.len > 0 && !line.starts_with("For more information") {
+                        message.push("$SP")
+                        message.push(line)
+                        message.push("\n")
+                    }
+                }
+                cli.Usage { message, ..u }
+            } else {
+                u
+            }
+        },
+        _ => u,
+    }
+}
+
+/// Prints a `cli.Usage` the way `cli.report` does, with `[[tint.tint_usage]]` applied
+/// first. Help (`code == 0`) goes to stdout; errors (`code != 0`) go to stderr.
+pub fn report<T: cli.Command>(move u: cli.Usage, config: Config) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let styled: cli.Usage = tint_usage<T>(move u, config)
+    let code: u8 = styled.code
+    let text: str = cli.show(styled)
+    if code == 0 {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch {
+            std.sys.IoError => return 1,
+        }
+    } else {
+        std.sys.Stdio.eprintln(text.trim_end())
+    }
+    code
+}
+
+/// Like [[tint.report]], but sends every `cli.Usage` — including missing-subcommand
+/// help and styled errors — to stdout, matching what `--help` does.
+pub fn report_to_stdout<T: cli.Command>(move u: cli.Usage, config: Config) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let styled: cli.Usage = tint_usage<T>(move u, config)
+    let code: u8 = styled.code
+    let text: str = cli.show(styled)
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch {
+        std.sys.IoError => return 1,
+    }
+    code
+}
+
+/// Parses `args` as `T` using Blood's built-in `@derive(cli.Command)` parser, returning
+/// the usual `cli.Usage` on `--help` / errors so callers may inspect it or pass it to
+/// [[tint.report]].
+pub fn parse<T: cli.Command>(args: Vec<str>) -> T fails { cli.Usage } {
+    cli.parse<T>(args)?
+}
+
+/// Runs `T` as the whole program, hijacking help output to `tint`'s badge style.
+/// Mirrors [[cli.run]]: `body` receives the parsed `T` and returns an exit code; help,
+/// version and parse errors are reported through [[tint.report]].
+@inline
+pub fn run<T: cli.Command>(config: Config, body: |T| -> u8 fails E) -> u8 needs { std.sys.Env, std.sys.Stdio } fails E {
+    let parsed: T = try {
+        cli.parse<T>(std.os.args())?
+    } catch {
+        u => return report_to_stdout<T>(move u, config),
+    }
+    body(parsed)?
+}
+
+@derive(cli.Command, Copy)
+struct Hi {
+    @cli.Command(short: "n", help: "Count")
+    n: u64 = 1,
+}
+
+@derive(cli.Command, Copy)
+@cli.Command(name: "sub", about: "Has subcommands.")
+pub enum SubCmd {
+    @cli.Command(help: "Go")
+    Go,
+    @cli.Command(help: "Stop")
+    Stop,
+}
+
+test "missing subcommand shows styled help with native exit code" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let u: cli.Usage = try {
+            let _ = cli.parse<SubCmd>([])?
+            return
+            return
+        } catch {
+            u => u
+        }
+        assert u.code == 2
+        assert u.kind is cli.UsageKind.Error { err } && err is cli.ParseError.MissingSubcommand { .. }
+        let cfg: Config = Config { color: ColorChoice.Never, ..Config.default() }
+        let styled: cli.Usage = tint_usage<SubCmd>(u, cfg)
+        assert styled.code == 2
+        assert styled.kind is cli.UsageKind.Error { err } && err is cli.ParseError.MissingSubcommand { .. }
+        let text: str = cli.show(styled)
+        assert text.starts_with("\n\n  USAGE \n\n   $ sub <command> [options]\n\n")
+        assert text.contains(" COMMANDS ")
+        assert text.contains("   go")
+        assert text.contains("   stop")
+    }
+}
+
+test "parse errors get badge styled output" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let u: cli.Usage = try {
+            let _ = cli.parse<SubCmd>(["--bogus"])?
+            return
+            return
+        } catch {
+            u => u
+        }
+        assert u.code == 2
+        let cfg: Config = Config { color: ColorChoice.Never, ..Config.default() }
+        let styled: cli.Usage = tint_usage<SubCmd>(u, cfg)
+        assert styled.code == 2
+        let text: str = cli.show(styled)
+        assert text.contains(" ERROR ")
+        assert text.contains("unexpected argument '--bogus'")
+        assert text.contains(" USAGE ")
+        assert text.contains("Usage:")
+    }
+}
+
+test "usage hijack replaces help text" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let u: cli.Usage = try {
+            cli.parse<Hi>(["--help"])?.n
+            return
+        } catch {
+            u => u
+        }
+        assert u.code == 0
+        assert u.kind is cli.UsageKind.Help { .. }
+        let _ = cli.show(u.clone())
+        let cfg: Config = Config { color: ColorChoice.Never, ..Config.default() }
+        let styled: cli.Usage = tint_usage<Hi>(u, cfg)
+        let text: str = cli.show(styled)
+        assert text.starts_with("\n\n  USAGE \n\n")
+        assert text.contains(" OPTIONS ")
+        assert text.contains("-n, --n <N>")
+    }
+}

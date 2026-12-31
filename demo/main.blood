@@ -1,0 +1,113 @@
+/// Demo CLI exercising `tint`: a `clor`-style badge help page over Blood's built-in
+/// `@derive(cli.Command)` parser.
+///
+/// Run `blood run demo.main -- --help`, `blood run demo.main -- run --help`, or
+/// `blood run demo.main -- --theme vibrant --help`.
+namespace demo
+
+/// A small task runner with subcommands, options, flags and a custom theme switch.
+@derive(cli.Command)
+@cli.Command(
+    name: "basic",
+    version: "0.0.0",
+    about: "A basic demo program to show tint",
+    after_help: "Run 'basic <command> --help' for details.",
+)
+pub struct Basic {
+    /// Color theme for help pages.
+    @cli.Command(long: "theme", help: "Help color theme", default: "default")
+    theme: str,
+    /// Force color even when stdout is not a TTY (auto honors NO_COLOR / FORCE_COLOR).
+    @cli.Command(long: "color", help: "Always emit ANSI color")
+    color: bool = false,
+    commands: Commands,
+}
+
+/// The available commands.
+@derive(cli.Command)
+pub enum Commands {
+    /// Run the basic example
+    Run {
+        @cli.Command(short: "n", help: "How many times to run", default: "1")
+        count: u64,
+        @cli.Command(short: "v", help: "Verbose output")
+        verbose: bool = false,
+    },
+    /// Authenticate with the YouTube API
+    Login {
+        @cli.Command(short: "t", help: "Access token")
+        token: str = "",
+    },
+    /// Reads all config keys & outputs
+    Config,
+    /// Prints a table of all volumes
+    Volumes,
+    /// Prints a table of recently created videos
+    Videos,
+}
+
+/// Resolves the theme requested on the command line.
+priv fn config_for(args: Basic) -> tint.Config {
+    let theme: tint.Theme = match args.theme {
+        "minimal" => tint.Theme.Minimal,
+        "vibrant" => tint.Theme.Vibrant,
+        _ => tint.Theme.Default,
+    }
+    let choice: tint.ColorChoice = if args.color { tint.ColorChoice.Always } else { tint.ColorChoice.Auto }
+    tint.Config { theme, color: choice, ..tint.Config.default() }
+}
+
+/// Prints what the parser decoded, so the demo proves the built-in parser still works.
+pub fn handle(args: Basic) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let label: str = match args.commands {
+        .Run { count, verbose } => "run ($count, verbose=$verbose)",
+        .Login { token } => "login (token=$token)",
+        .Config => "config",
+        .Volumes => "volumes",
+        .Videos => "videos",
+    }
+    std.sys.Stdio.write_out("basic: $label\n")?
+    0
+}
+
+/// Entry: parse with Blood's built-in CLI parser, hijacking help output with `tint`.
+/// The theme is chosen directly from raw argv before parsing so `--theme` can also style
+/// the help page produced by `--help` (which short-circuits parsing).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let cfg: tint.Config = tint.config_from_args(std.os.args(), tint.Config.default())
+    try {
+        let args: Basic = tint.parse<Basic>(std.os.args())?
+        handle(args)?
+    } catch {
+        std.sys.IoError { .. } => 1,
+        u => tint.report<Basic>(u, cfg),
+    }
+}
+
+test "parses root options and a subcommand" {
+    let args: Basic = tint.parse<Basic>(["--theme", "minimal", "run", "-n", "3", "-v"])?
+    assert args.theme == "minimal"
+    assert args.commands is .Run { count, verbose } && count == 3 && verbose
+    assert config_for(args).theme == tint.Theme.Minimal
+}
+
+test "help is replaced by the badge style" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let cfg: tint.Config = tint.Config { color: tint.ColorChoice.Never, ..tint.Config.default() }
+        let page: str = tint.help<Basic>(cfg, cli.HelpLevel.Long)
+        assert page.starts_with("\n\n  USAGE \n\n   $ basic <command> [options]\n\n")
+        assert page.contains(" COMMANDS ")
+        assert page.contains(" OPTIONS ")
+        assert page.contains("   run")
+        assert page.contains("   login")
+        assert page.contains("   --theme <THEME>")
+    }
+}
+
+test "config_from_args reads theme and color flags" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let cfg: tint.Config = tint.config_from_args(["--theme", "vibrant", "--color", "--help"], tint.Config.default())
+        assert cfg.theme == tint.Theme.Vibrant
+        assert cfg.color == tint.ColorChoice.Always
+    }
+}

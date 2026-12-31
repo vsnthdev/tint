@@ -1,0 +1,205 @@
+/// Colors, badges, and ANSI SGR helpers used by [[tint]]'s badge-style help renderer.
+///
+/// Mirrors `clor::ClorStyle` and its `Theme` presets, emitting the exact Chalk-compatible
+/// escape sequences (`\x1b[42m`, `\x1b[38;2;0;0;0m`, `\x1b[1m`, `\x1b[22m\x1b[39m\x1b[49m`)
+/// used by `clor`'s `render_rupa_styled`.
+namespace tint
+
+/// A preset palette, matching `clor::Theme`.
+@derive(std.Eq, std.Show, Copy)
+pub enum Theme {
+    /// High-contrast colored header banners (green USAGE, blue COMMANDS, yellow OPTIONS).
+    Default,
+    /// Soft foreground colors without heavy background fills.
+    Minimal,
+    /// Bright neon colors.
+    Vibrant,
+}
+
+/// The style applied to one part of a help page.
+///
+/// `bg` is an ANSI background code (`42` green, `44` blue, `43` yellow) or `0` for none.
+/// `fg` is an ANSI foreground code (`0` = truecolor black via `38;2;0;0;0m`, `94` bright
+/// blue, `93` bright yellow, `36` cyan, `95` bright magenta) or `-1` for none.
+/// `bold` and `dim` emit `\x1b[1m` / `\x1b[2m`; resets follow Chalk order.
+@derive(std.Eq, std.Show, Copy)
+pub struct Style {
+    pub bg: u8 = 0,
+    pub fg: i16 = -1,
+    pub bold: bool = false,
+    pub dim: bool = false,
+}
+
+/// The complete style configuration for a rendered help page.
+@derive(std.Eq, std.Show, Copy)
+pub struct StyleConfig {
+    pub usage_badge: Style,
+    pub commands_badge: Style,
+    pub options_badge: Style,
+    pub prompt: Style,
+    pub command_placeholder: Style,
+    pub options_placeholder: Style,
+    pub command_name: Style,
+    pub option_flags: Style,
+}
+
+/// The default `clor` / `rupa` badge palette.
+pub fn style_default() -> StyleConfig {
+    let black_on = Style { fg: 0, bold: true }
+    StyleConfig {
+        usage_badge: Style { bg: 42, ..black_on },
+        commands_badge: Style { bg: 44, ..black_on },
+        options_badge: Style { bg: 43, ..black_on },
+        prompt: Style { dim: true },
+        command_placeholder: Style { fg: 94 },
+        options_placeholder: Style { fg: 93 },
+        command_name: Style { fg: 94 },
+        option_flags: Style { fg: 93 },
+    }
+}
+
+/// A quiet palette: no background fills, soft ANSI foregrounds.
+pub fn style_minimal() -> StyleConfig {
+    StyleConfig {
+        usage_badge: Style { fg: 32, bold: true },
+        commands_badge: Style { fg: 34, bold: true },
+        options_badge: Style { fg: 33, bold: true },
+        prompt: Style { dim: true },
+        command_placeholder: Style { fg: 94 },
+        options_placeholder: Style { fg: 93 },
+        command_name: Style { fg: 94 },
+        option_flags: Style { fg: 93 },
+    }
+}
+
+/// A vibrant palette: bright fills and bright foregrounds.
+pub fn style_vibrant() -> StyleConfig {
+    let black_on = Style { fg: 0, bold: true }
+    StyleConfig {
+        usage_badge: Style { bg: 42, ..black_on },
+        commands_badge: Style { bg: 45, ..black_on },
+        options_badge: Style { bg: 43, ..black_on },
+        prompt: Style { fg: 95, bold: true },
+        command_placeholder: Style { fg: 96, bold: true },
+        options_placeholder: Style { fg: 93, bold: true },
+        command_name: Style { fg: 96, bold: true },
+        option_flags: Style { fg: 93, bold: true },
+    }
+}
+
+/// Resolves `theme` into a concrete [[StyleConfig]].
+pub fn style_for(theme: Theme) -> StyleConfig {
+    match theme {
+        Theme.Default => style_default(),
+        Theme.Minimal => style_minimal(),
+        Theme.Vibrant => style_vibrant(),
+    }
+}
+
+/// Wraps `text` in the ANSI SGR sequences described by `style`, with Chalk-order resets.
+/// When `color` is false, returns `text` unchanged.
+pub fn paint(text: str, style: Style, color: bool) -> str {
+    if !color || (style.bg == 0 && style.fg == -1 && !style.bold && !style.dim) {
+        return text.clone()
+    }
+    let out: str = ""
+    if style.bg != 0 {
+        out.push("\u{1b}[")
+        out.push_u64(style.bg.to_u64())
+        out.push("m")
+    }
+    if style.fg == 0 {
+        out.push("\u{1b}[38;2;0;0;0m")
+    } else if style.fg > 0 {
+        out.push("\u{1b}[")
+        out.push_u64(style.fg.to_u64())
+        out.push("m")
+    }
+    if style.bold {
+        out.push("\u{1b}[1m")
+    }
+    if style.dim {
+        out.push("\u{1b}[2m")
+    }
+    out.push(text)
+    if style.bold || style.dim {
+        out.push("\u{1b}[22m")
+    }
+    if style.fg != -1 {
+        out.push("\u{1b}[39m")
+    }
+    if style.bg != 0 {
+        out.push("\u{1b}[49m")
+    }
+    out
+}
+
+/// Wraps `label` in a badge with one space of padding on each side, matching `clor`'s
+/// `" USAGE "` / `" COMMANDS "` / `" OPTIONS "` banners.
+pub fn badge(label: str, style: Style, color: bool) -> str {
+    paint(" $label ", style, color)
+}
+
+/// Whether ANSI escapes should be emitted for `color` on stdout (`fd = 1`).
+///
+/// `Auto` honors `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, `TERM=dumb`,
+/// and TTY detection via [[std.sys.ColorMode.is_enabled]]. Needs `std.os.Libc`, so a caller
+/// without FFI should use [[color_enabled_no_ffi]] instead.
+pub fn color_enabled(c: std.sys.ColorMode) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    std.sys.ColorMode.is_enabled(c, 1)
+}
+
+/// FFI-free approximation of [[color_enabled]]: `Always` wins, `Never` loses, and `Auto`
+/// checks `NO_COLOR` / `FORCE_COLOR` / `CLICOLOR_FORCE` / `CLICOLOR=0` / `TERM=dumb` plus
+/// `std.sys.Stdio.is_tty(1)`.
+pub fn color_enabled_no_ffi(c: std.sys.ColorMode) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match c {
+        std.sys.ColorMode.Never => false,
+        std.sys.ColorMode.Always => true,
+        std.sys.ColorMode.Auto => {
+            let no_color = std.sys.Env.var("NO_COLOR") ?? ""
+            if no_color.len > 0 {
+                return false
+            }
+            let force = std.sys.Env.var("FORCE_COLOR") ?? ""
+            let clicolor_force = std.sys.Env.var("CLICOLOR_FORCE") ?? ""
+            if (force.len > 0 && force != "0") || (clicolor_force.len > 0 && clicolor_force != "0") {
+                return true
+            }
+            if (std.sys.Env.var("CLICOLOR") ?? "") == "0" {
+                return false
+            }
+            if (std.sys.Env.var("TERM") ?? "") == "dumb" {
+                return false
+            }
+            std.sys.Stdio.is_tty(1)
+        },
+    }
+}
+
+test "style_default matches clor badges" {
+    let s = style_default()
+    assert s.usage_badge.bg == 42
+    assert s.commands_badge.bg == 44
+    assert s.options_badge.bg == 43
+    assert s.usage_badge.fg == 0 && s.usage_badge.bold
+    assert s.prompt.dim
+}
+
+test "paint emits exact rupa ANSI sequences" {
+    assert paint(" USAGE ", style_default().usage_badge, true) == "\u{1b}[42m\u{1b}[38;2;0;0;0m\u{1b}[1m USAGE \u{1b}[22m\u{1b}[39m\u{1b}[49m"
+    assert paint("command", style_default().command_placeholder, true) == "\u{1b}[94mcommand\u{1b}[39m"
+    assert paint("$", style_default().prompt, true) == "\u{1b}[2m$\u{1b}[22m"
+}
+
+test "paint without color is plain text" {
+    assert paint(" USAGE ", style_default().usage_badge, false) == " USAGE "
+    assert badge("OPTIONS", style_default().options_badge, false) == " OPTIONS "
+}
+
+test "themes produce distinct palettes" {
+    assert style_for(Theme.Default) == style_default()
+    assert style_for(Theme.Minimal) == style_minimal()
+    assert style_for(Theme.Vibrant) == style_vibrant()
+    assert style_minimal().usage_badge.bg == 0
+}

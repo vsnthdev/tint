@@ -1,0 +1,321 @@
+/// Renders a badge-style `clor` / `rupa` help page from Blood's built-in `cli.help` page.
+///
+/// Blood seals the fields of `cli.Spec`, `cli.Cmd` and `cli.Arg`, so the facts come from
+/// `cli.help(s, cmd, level)` (the exact page the built-in parser prints). This module
+/// restructures those facts into `clor`'s banner layout: green `USAGE`, blue `COMMANDS`,
+/// yellow `OPTIONS`, a dimmed `$` prompt, `<command>` / `[options]` placeholders, and
+/// aligned columns with 3-space separators.
+namespace tint
+
+pub const SP: str = "   "
+pub const CP: str = " "
+
+/// One row of a `COMMANDS` or `OPTIONS` section.
+priv struct Row {
+    left: str,
+    text: str,
+}
+
+/// First paragraph of `text` (up to the first blank line), handling CRLF.
+priv fn first_paragraph(text: str) -> str {
+    let tb: [u8] = text
+    let lf: u64 = std.bytes.find(tb, 0u64, tb.len, b"\n\n")
+    let crlf: u64 = std.bytes.find(tb, 0u64, tb.len, b"\r\n\r\n")
+    let cut: u64 = if lf < crlf { lf } else { crlf }
+    if cut < tb.len { text[0u64..cut].clone() } else { text.clone() }
+}
+
+/// Splits `page` into non-empty lines, dropping a trailing empty line.
+priv fn lines_of(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in page.lines() {
+        if line.len > 0 { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Parsed structure of the built-in `cli.help` page.
+priv struct Page {
+    about: str,
+    usage: str,
+    commands: Vec<Row>,
+    sections: Vec<(str, Vec<Row>)>,
+}
+
+/// Parses one `  left   text` row from `cli.help` into a [[Row]] with plain left and text.
+/// `min_left` is the known start of the left column (`2` for commands/options, `6` for
+/// wrapped text continuation lines), so alignment spaces are stripped cleanly.
+priv fn parse_row(line: str, style: StyleConfig, color: bool) -> Row {
+    let raw: [u8] = line
+    let start: u64 = 0
+    while start < raw.len && raw[start] == ' ' { start += 1 }
+    // The left column ends at the first run of 2+ spaces after column `start`.
+    let split: u64 = raw.len
+    let i: u64 = start
+    while i + 1 < raw.len {
+        if raw[i] == ' ' && raw[i + 1] == ' ' {
+            split = i
+            break
+        }
+        i += 1
+    }
+    let left: str = line[start..split].trim().clone()
+    let text: str = if split < raw.len { line[split..raw.len].trim().clone() } else { "" }
+    let is_cmd: bool = !left.starts_with("-") && !left.starts_with("<") && !left.starts_with("[")
+    let paint_style: Style = if is_cmd { style.command_name } else { style.option_flags }
+    Row { left: paint(left, paint_style, color), text }
+}
+
+/// Extracts the structured facts of `cli.help(s, cmd, level)`.
+priv fn parse_page(plain: str, style: StyleConfig, color: bool) -> Page {
+    let ls: Vec<str> = lines_of(plain)
+    let about: Vec<str> = []
+    let usage: str = ""
+    let sections: Vec<(str, Vec<Row>)> = []
+    let cur_title: str = ""
+    let cur_rows: Vec<Row> = []
+    let in_about: bool = true
+    let in_usage: bool = false
+    let i: u64 = 0
+    while i < ls.len() {
+        let line: str = ls[i]
+        if line.starts_with("Usage:") {
+            in_about = false
+            in_usage = true
+            usage = line.clone()
+            i += 1
+            continue
+        }
+        if in_usage && line.starts_with("       ") {
+            usage.push("\n")
+            usage.push(line)
+            i += 1
+            continue
+        }
+        in_usage = false
+        if line.ends_with(":") && !line.starts_with("  ") {
+            if cur_title.len() > 0 && !cur_rows.is_empty() {
+                sections.push((cur_title.clone(), cur_rows))
+            }
+            cur_title = line[0..line.len - 1].clone()
+            cur_rows = []
+            i += 1
+            continue
+        }
+        if line.starts_with("  ") && cur_title.len() > 0 {
+            let row: Row = parse_row(line, style, color)
+            if row.left.len > 0 { cur_rows.push(row) }
+            i += 1
+            continue
+        }
+        if in_about {
+            about.push(line.trim().clone())
+        }
+        i += 1
+    }
+    if cur_title.len() > 0 && !cur_rows.is_empty() {
+        sections.push((cur_title.clone(), cur_rows))
+    }
+    let cmd_rows: Vec<Row> = []
+    let other: Vec<(str, Vec<Row>)> = []
+    for entry in move sections {
+        if entry.0 == "Commands" {
+            cmd_rows = entry.1
+        } else {
+            other.push(entry)
+        }
+    }
+    let about_text: str = std.text.join(about, "\n")
+    let usage_text: str = usage.clone()
+    Page { about: about_text, usage: usage_text, commands: cmd_rows, sections: other }
+}
+
+/// Renders one badge-style aligned section (matching `clor`: no wrapping, 3-space separators).
+priv fn render_section(mut out: str, label: str, badge_style: Style, rows: Vec<Row>, color: bool) {
+    if rows.is_empty() { return }
+    out.push("\n$CP")
+    out.push(badge(label, badge_style, color))
+    out.push("\n\n")
+    let widest: u64 = 0
+    for r in rows {
+        let w: u64 = visible_width(r.left, color)
+        if w > widest { widest = w }
+    }
+    for r in rows {
+        let pad: u64 = widest - visible_width(r.left, color)
+        out.push(SP)
+        out.push(r.left)
+        if r.text.len > 0 {
+            for _ in 0..pad { out.push(" ") }
+            out.push(SP)
+            out.push(r.text)
+        }
+        out.push("\n")
+    }
+}
+
+/// Visible display width of `text`, ignoring ANSI SGR sequences.
+priv fn visible_width(text: str, color: bool) -> u64 {
+    if !color { return text.str_width() }
+    let out: str = ""
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 0x1bu8 && i + 1 < b.len && b[i + 1] == '[' {
+            let end: u64 = ansi.sequence_end(b, i)
+            i = end
+        } else {
+            let next: u64 = std.text.next_grapheme(text, i)
+            out.push(text[i..next])
+            i = next
+        }
+    }
+    out.str_width()
+}
+
+/// Badge labels used by `tint`.
+pub const USAGE_BADGE: str = "USAGE"
+pub const COMMANDS_BADGE: str = "COMMANDS"
+pub const OPTIONS_BADGE: str = "OPTIONS"
+
+/// Renders the full `clor` badge-style help page for `cmd` in `s` at `level`.
+pub fn render_help(
+    s: cli.Spec,
+    cmd: cli.CmdId,
+    level: cli.HelpLevel,
+    style: StyleConfig,
+    color: bool,
+) -> str {
+    let plain: str = cli.help(s, cmd, level)
+    let page: Page = parse_page(plain, style, color)
+    let out: str = "\n\n$CP"
+    out.push(badge(USAGE_BADGE, style.usage_badge, color))
+    out.push("\n\n")
+
+    let has_cmds: bool = !page.commands.is_empty()
+    let cmd_placeholder: str = if has_cmds { "<" } else { "[" }
+    cmd_placeholder.push(paint("command", style.command_placeholder, color))
+    cmd_placeholder.push(if has_cmds { ">" } else { "]" })
+    let opt_placeholder: str = "[${paint("options", style.options_placeholder, color)}]"
+    let prompt: str = paint("$", style.prompt, color)
+    let prog: str = s.command_name(cmd).to_owned()
+    out.push("$SP$prompt $prog $cmd_placeholder $opt_placeholder\n\n")
+
+    if page.about.len > 0 {
+        for line in page.about.lines() {
+            out.push("$SP$line\n")
+        }
+    }
+
+    render_section(mut out, COMMANDS_BADGE, style.commands_badge, page.commands, color)
+    // All built-in help sections (Options, Arguments, Global Options, custom `section:`s)
+    // are folded under a single colored OPTIONS badge, matching `clor`'s layout.
+    let opts: Vec<Row> = []
+    for entry in page.sections {
+        for r in entry.1 { opts.push(r.clone()) }
+    }
+    render_section(mut out, OPTIONS_BADGE, style.options_badge, opts, color)
+    out
+}
+
+/// Convenience: renders `clor` help for the root of `T` using `cli.describe<T>("")`.
+pub fn render<T: cli.Command>(level: cli.HelpLevel, style: StyleConfig, color: bool) -> str {
+    let s: cli.Spec = cli.describe<T>("")
+    render_help(s, cli.ROOT_CMD, level, style, color)
+}
+
+/// Finds the command in `s` whose built-in `cli.usage` equals `usage`, returning
+/// `cli.ROOT_CMD` when no command matches. Used to carry the parser's exact command
+/// target into [[tint.render_help]] when hijacking a `cli.Usage`.
+pub fn find_command(s: cli.Spec, usage: str) -> cli.CmdId {
+    if usage.len == 0 { return cli.ROOT_CMD }
+    let found: cli.CmdId = cli.ROOT_CMD
+    let queue: Vec<cli.CmdId> = [cli.ROOT_CMD]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: cli.CmdId = queue[head]
+        if cli.usage(s, cur) == usage { return cur }
+        for w in usage.split(" ") {
+            if w.len > 0 && !w.starts_with("-") && !w.starts_with("<") && !w.starts_with("[") {
+                if s.find_child(cur, w) is .Some(child) {
+                    queue.push(child)
+                }
+            }
+        }
+        head += 1
+    }
+    found
+}
+
+/// Renders the full badge help page for the command in `s` whose `cli.usage` matches
+/// `usage` (used by [[tint.tint_usage]] to keep subcommand help accurate).
+pub fn render_usage(
+    s: cli.Spec,
+    usage: str,
+    level: cli.HelpLevel,
+    style: StyleConfig,
+    color: bool,
+) -> str {
+    let cmd: cli.CmdId = find_command(s, usage)
+    render_help(s, cmd, level, style, color)
+}
+
+/// `tint`'s own test fixtures.
+@derive(cli.Command, Copy)
+@cli.Command(name: "painter", about: "Paints things.")
+pub struct PaintArgs {
+    @cli.Command(short: "n", help: "How many coats")
+    coats: u64 = 1,
+    @cli.Command(short: "v", help: "Verbose output")
+    verbose: bool = false,
+}
+
+test "badge help matches clor layout" {
+    let out: str = render<PaintArgs>(cli.HelpLevel.Long, style_default(), false)
+    assert out.starts_with("\n\n  USAGE \n\n   $ painter [command] [options]\n\n")
+    assert out.contains("   Paints things.\n")
+    assert out.contains(" OPTIONS ")
+    assert out.contains("   -n, --coats <COATS>   How many coats [default: 1]\n")
+    assert out.contains("   -v, --verbose         Verbose output\n")
+    assert out.contains("   -h, --help            Print help\n")
+}
+
+test "render color emits rupa badges" {
+    let out: str = render<PaintArgs>(cli.HelpLevel.Long, style_default(), true)
+    assert out.contains("\u{1b}[42m\u{1b}[38;2;0;0;0m\u{1b}[1m USAGE \u{1b}[22m\u{1b}[39m\u{1b}[49m")
+    assert out.contains("\u{1b}[2m$\u{1b}[22m")
+    assert out.contains("\u{1b}[94mcommand\u{1b}[39m")
+    assert out.contains("\u{1b}[93moptions\u{1b}[39m")
+    assert out.contains("\u{1b}[43m\u{1b}[38;2;0;0;0m\u{1b}[1m OPTIONS \u{1b}[22m\u{1b}[39m\u{1b}[49m")
+}
+
+test "parse_page keeps commands and options separately" {
+    let plain: str = cli.help(cli.describe<PaintArgs>("app"), cli.ROOT_CMD, cli.HelpLevel.Long)
+    let page: Page = parse_page(plain, style_default(), false)
+    assert page.usage == "Usage: app [OPTIONS]"
+    assert page.commands.len() == 0
+    assert page.sections.len() == 1
+    assert page.sections[0].0 == "Options"
+}
+
+test "find_command resolves nested subcommands by usage line" {
+    let s: cli.Spec = cli.describe<NestedSub>("tool")
+    let root_usage: str = cli.usage(s, cli.ROOT_CMD)
+    assert find_command(s, root_usage) == cli.ROOT_CMD
+    let child: Option<cli.CmdId> = s.find_child(cli.ROOT_CMD, "serve")
+    let cid: cli.CmdId = child.unwrap_or(cli.ROOT_CMD)
+    let child_usage: str = cli.usage(s, cid)
+    assert child_usage != root_usage
+    assert find_command(s, child_usage) == cid
+    let rendered: str = render_usage(s, child_usage, cli.HelpLevel.Long, style_default(), false)
+    assert rendered.contains("--port <PORT>")
+}
+
+@derive(cli.Command, Copy)
+pub enum NestedSub {
+    @cli.Command(help: "Serve files")
+    Serve {
+        @cli.Command(long: "port", help: "Port to bind")
+        port: u64 = 8080,
+    },
+}
